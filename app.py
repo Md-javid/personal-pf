@@ -172,6 +172,76 @@ def check_rate_limit(client_ip: str) -> bool:
     IP_REQUEST_LOGS[client_ip].append(now)
     return True
 
+
+def get_client_ip(request: Optional[Request]) -> str:
+    """Real visitor IP.
+
+    Behind nginx every request arrives from 127.0.0.1, so per-IP limits would
+    treat all visitors as one. Trust the proxy headers only when the direct
+    peer is the local proxy. X-Real-IP is set by nginx itself; for
+    X-Forwarded-For use the last hop (the one nginx appended), since earlier
+    entries can be forged by the client.
+    """
+    if request is None or request.client is None:
+        return "unknown"
+    peer = request.client.host
+    if peer in ("127.0.0.1", "::1"):
+        real_ip = request.headers.get("x-real-ip", "").strip()
+        if real_ip:
+            return real_ip
+        forwarded = [h.strip() for h in request.headers.get("x-forwarded-for", "").split(",") if h.strip()]
+        if forwarded:
+            return forwarded[-1]
+    return peer
+
+
+# ---------------------------------------------------------------------------
+# Lead-form abuse protection (stops automated enquiry floods)
+# ---------------------------------------------------------------------------
+ENQUIRY_PER_IP_LIMIT = 3               # enquiries per IP ...
+ENQUIRY_PER_IP_WINDOW = 3600           # ... per hour
+ENQUIRY_ALERTS_PER_HOUR = 10           # lead emails/WhatsApp alerts per hour, all visitors combined
+ENQUIRY_DEDUPE_WINDOW = 24 * 3600      # identical email+message only alerts once a day
+ENQUIRY_IP_LOGS: Dict[str, List[float]] = defaultdict(list)
+ENQUIRY_ALERT_LOG: List[float] = []
+ENQUIRY_RECENT: Dict[str, float] = {}
+EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]+\.[A-Za-z]{2,}$")
+
+
+def enquiry_ip_allowed(client_ip: str) -> bool:
+    now = time.time()
+    if len(ENQUIRY_IP_LOGS) > 5000:  # keep memory bounded
+        for ip in [k for k, v in ENQUIRY_IP_LOGS.items() if not v or now - v[-1] > ENQUIRY_PER_IP_WINDOW]:
+            del ENQUIRY_IP_LOGS[ip]
+    recent = [t for t in ENQUIRY_IP_LOGS[client_ip] if now - t < ENQUIRY_PER_IP_WINDOW]
+    if len(recent) >= ENQUIRY_PER_IP_LIMIT:
+        ENQUIRY_IP_LOGS[client_ip] = recent
+        return False
+    recent.append(now)
+    ENQUIRY_IP_LOGS[client_ip] = recent
+    return True
+
+
+def enquiry_alert_budget_available() -> bool:
+    now = time.time()
+    ENQUIRY_ALERT_LOG[:] = [t for t in ENQUIRY_ALERT_LOG if now - t < 3600]
+    if len(ENQUIRY_ALERT_LOG) >= ENQUIRY_ALERTS_PER_HOUR:
+        return False
+    ENQUIRY_ALERT_LOG.append(now)
+    return True
+
+
+def is_duplicate_enquiry(email: str, message: str) -> bool:
+    import hashlib
+    now = time.time()
+    for k in [k for k, t in ENQUIRY_RECENT.items() if now - t > ENQUIRY_DEDUPE_WINDOW]:
+        del ENQUIRY_RECENT[k]
+    key = hashlib.sha256(f"{email.lower()}|{' '.join(message.lower().split())}".encode()).hexdigest()
+    if key in ENQUIRY_RECENT:
+        return True
+    ENQUIRY_RECENT[key] = now
+    return False
+
 # ---------------------------------------------------------------------------
 # Security & Prompt Injection Firewall
 # ---------------------------------------------------------------------------
@@ -1182,7 +1252,7 @@ def health():
 
 @app.post("/api/chat", response_model=ChatResponse)
 def chat(req: ChatRequest, request: Request = None):
-    client_ip = request.client.host if (request and request.client) else "127.0.0.1"
+    client_ip = get_client_ip(request)
     
     # 1. Rate Limiting Check
     if not check_rate_limit(client_ip):
@@ -1307,9 +1377,13 @@ class SubscribeRequest(BaseModel):
     email: str
 
 @app.post("/api/subscribe")
-def subscribe(req: SubscribeRequest):
+def subscribe(req: SubscribeRequest, request: Request):
     try:
+        if not enquiry_ip_allowed(get_client_ip(request)):
+            raise HTTPException(status_code=429, detail="Too many requests. Please try again later.")
         clean_email = sanitize_user_input(req.email)
+        if not EMAIL_RE.match(clean_email):
+            raise HTTPException(status_code=400, detail="Please enter a valid email address.")
         conn = sqlite3.connect(DB_PATH)
         c = conn.cursor()
         c.execute("INSERT OR IGNORE INTO subscribers (email) VALUES (?)", (clean_email,))
@@ -1319,6 +1393,8 @@ def subscribe(req: SubscribeRequest):
         send_whatsapp_notification(f"🎉 New Subscriber Alert!\nEmail: {clean_email}")
         
         return {"status": "success", "message": "Subscribed successfully! We saved your email in our local database."}
+    except HTTPException:
+        raise
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -1332,12 +1408,26 @@ class EnquiryRequest(BaseModel):
     phone_code: str = "+91"
     phone_number: str = ""
     message: str
+    website: str = ""  # honeypot: hidden in the form, only bots fill it in
 
 @app.post("/api/enquiry")
 def create_enquiry(req: EnquiryRequest, request: Request):
     try:
-        client_ip = request.client.host if request.client else "127.0.0.1"
-        
+        client_ip = get_client_ip(request)
+        ok_response = {
+            "status": "success",
+            "message": "Thank you! Your project enquiry has been submitted successfully. Javid will review your brief and contact you shortly."
+        }
+
+        # Bots fill every field, including the hidden honeypot. Pretend success, do nothing.
+        if req.website.strip():
+            print(f"[ENQUIRY BLOCKED] honeypot filled from {client_ip}")
+            return ok_response
+
+        if not enquiry_ip_allowed(client_ip):
+            print(f"[ENQUIRY BLOCKED] rate limit hit from {client_ip}")
+            raise HTTPException(status_code=429, detail="Too many enquiries from your network. Please email connectjavid27@gmail.com directly.")
+
         clean_name = sanitize_user_input(req.name)
         clean_email = sanitize_user_input(req.email)
         clean_service = sanitize_user_input(req.service)
@@ -1346,6 +1436,8 @@ def create_enquiry(req: EnquiryRequest, request: Request):
 
         if not clean_name or not clean_email or not clean_message:
             raise HTTPException(status_code=400, detail="Name, email, and message are required.")
+        if len(clean_name) < 2 or not EMAIL_RE.match(clean_email) or len(clean_message) < 10:
+            raise HTTPException(status_code=400, detail="Please enter your name, a valid email address, and a short message (10+ characters).")
 
         # 1. Save neatly in SQLite database
         conn = sqlite3.connect(DB_PATH)
@@ -1357,13 +1449,16 @@ def create_enquiry(req: EnquiryRequest, request: Request):
         conn.commit()
         conn.close()
 
-        # 2. Dispatch Instant Responsive HTML Email + WhatsApp Notification
-        send_enquiry_email(clean_name, clean_email, clean_service, full_phone, clean_message, client_ip)
+        # 2. Notify (email + WhatsApp), unless it is a repeat or the hourly alert budget is spent.
+        #    Every enquiry is still stored above, so nothing is lost.
+        if is_duplicate_enquiry(clean_email, clean_message):
+            print(f"[ENQUIRY STORED, NO ALERT] duplicate from {client_ip}")
+        elif not enquiry_alert_budget_available():
+            print(f"[ENQUIRY STORED, NO ALERT] hourly alert limit reached ({client_ip})")
+        else:
+            send_enquiry_email(clean_name, clean_email, clean_service, full_phone, clean_message, client_ip)
 
-        return {
-            "status": "success",
-            "message": "Thank you! Your project enquiry has been submitted successfully. Javid will review your brief and contact you shortly."
-        }
+        return ok_response
     except HTTPException:
         raise
     except Exception as e:

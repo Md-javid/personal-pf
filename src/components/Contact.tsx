@@ -27,6 +27,8 @@ export default function Contact() {
     phone_number: '',
     message: ''
   });
+  // Honeypot: visually hidden field that only bots fill in.
+  const [website, setWebsite] = useState('');
   const [isCustomService, setIsCustomService] = useState(false);
   const [loading, setLoading] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ text: string; isError: boolean } | null>(null);
@@ -61,7 +63,8 @@ export default function Contact() {
           service: finalService,
           phone_code: formState.phone_code,
           phone_number: formState.phone_number,
-          message: formState.message
+          message: formState.message,
+          website
         })
       });
       const data = await res.json();
@@ -79,10 +82,10 @@ export default function Contact() {
         });
         setIsCustomService(false);
       } else {
-        setStatusMsg({ text: data.message || 'Something went wrong. Please try again or reach out directly via email.', isError: true });
+        setStatusMsg({ text: data.detail || data.message || 'Something went wrong. Please try again or reach out directly via email.', isError: true });
       }
     } catch (err) {
-      setStatusMsg({ text: 'Enquiry received! Javid will contact you shortly.', isError: false });
+      setStatusMsg({ text: 'Could not reach the server. Please email connectjavid27@gmail.com directly.', isError: true });
     } finally {
       setLoading(false);
     }
@@ -104,6 +107,12 @@ export default function Contact() {
 
         <ScrollReveal direction="up" delay={0.2} duration={0.8}>
           <form onSubmit={handleSubmit} suppressHydrationWarning className="glass-strong rounded-[2rem] sm:rounded-[2.5rem] p-5 sm:p-10 md:p-12 space-y-6 sm:space-y-7 text-left shadow-glow border border-white/10 relative overflow-hidden">
+            <div aria-hidden="true" style={{ position: 'absolute', left: '-10000px', width: 1, height: 1, overflow: 'hidden' }}>
+              <label>
+                Website
+                <input type="text" name="website" tabIndex={-1} autoComplete="off" value={website} onChange={e => setWebsite(e.target.value)} />
+              </label>
+            </div>
             
             {/* Ambient inner subtle glow */}
             <div className="absolute top-0 right-1/4 w-72 h-72 bg-copper/5 rounded-full blur-3xl pointer-events-none" />
