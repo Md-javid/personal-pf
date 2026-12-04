@@ -198,28 +198,41 @@ def get_client_ip(request: Optional[Request]) -> str:
 # ---------------------------------------------------------------------------
 # Lead-form abuse protection (stops automated enquiry floods)
 # ---------------------------------------------------------------------------
-ENQUIRY_PER_IP_LIMIT = 3               # enquiries per IP ...
+ENQUIRY_PER_IP_LIMIT = 3               # accepted enquiries per IP ...
 ENQUIRY_PER_IP_WINDOW = 3600           # ... per hour
+ENQUIRY_ATTEMPT_LIMIT = 20             # any submissions (incl. rejected ones) per IP per hour
 ENQUIRY_ALERTS_PER_HOUR = 10           # lead emails/WhatsApp alerts per hour, all visitors combined
 ENQUIRY_DEDUPE_WINDOW = 24 * 3600      # identical email+message only alerts once a day
 ENQUIRY_IP_LOGS: Dict[str, List[float]] = defaultdict(list)
+ENQUIRY_ATTEMPT_LOGS: Dict[str, List[float]] = defaultdict(list)
 ENQUIRY_ALERT_LOG: List[float] = []
 ENQUIRY_RECENT: Dict[str, float] = {}
 EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]+\.[A-Za-z]{2,}$")
 
 
-def enquiry_ip_allowed(client_ip: str) -> bool:
+def _limit_hit(logs: Dict[str, List[float]], client_ip: str, limit: int, window: int) -> bool:
+    """Record a hit for client_ip; return True if it is over the limit for the window."""
     now = time.time()
-    if len(ENQUIRY_IP_LOGS) > 5000:  # keep memory bounded
-        for ip in [k for k, v in ENQUIRY_IP_LOGS.items() if not v or now - v[-1] > ENQUIRY_PER_IP_WINDOW]:
-            del ENQUIRY_IP_LOGS[ip]
-    recent = [t for t in ENQUIRY_IP_LOGS[client_ip] if now - t < ENQUIRY_PER_IP_WINDOW]
-    if len(recent) >= ENQUIRY_PER_IP_LIMIT:
-        ENQUIRY_IP_LOGS[client_ip] = recent
-        return False
+    if len(logs) > 5000:  # keep memory bounded
+        for ip in [k for k, v in logs.items() if not v or now - v[-1] > window]:
+            del logs[ip]
+    recent = [t for t in logs[client_ip] if now - t < window]
+    if len(recent) >= limit:
+        logs[client_ip] = recent
+        return True
     recent.append(now)
-    ENQUIRY_IP_LOGS[client_ip] = recent
-    return True
+    logs[client_ip] = recent
+    return False
+
+
+def enquiry_attempt_allowed(client_ip: str) -> bool:
+    """Loose cap on every submission, so junk can't hammer the endpoint."""
+    return not _limit_hit(ENQUIRY_ATTEMPT_LOGS, client_ip, ENQUIRY_ATTEMPT_LIMIT, ENQUIRY_PER_IP_WINDOW)
+
+
+def enquiry_ip_allowed(client_ip: str) -> bool:
+    """Strict cap on accepted enquiries. Typos and validation errors don't count."""
+    return not _limit_hit(ENQUIRY_IP_LOGS, client_ip, ENQUIRY_PER_IP_LIMIT, ENQUIRY_PER_IP_WINDOW)
 
 
 def enquiry_alert_budget_available() -> bool:
@@ -1379,7 +1392,7 @@ class SubscribeRequest(BaseModel):
 @app.post("/api/subscribe")
 def subscribe(req: SubscribeRequest, request: Request):
     try:
-        if not enquiry_ip_allowed(get_client_ip(request)):
+        if not enquiry_attempt_allowed(get_client_ip(request)):
             raise HTTPException(status_code=429, detail="Too many requests. Please try again later.")
         clean_email = sanitize_user_input(req.email)
         if not EMAIL_RE.match(clean_email):
@@ -1424,9 +1437,9 @@ def create_enquiry(req: EnquiryRequest, request: Request):
             print(f"[ENQUIRY BLOCKED] honeypot filled from {client_ip}")
             return ok_response
 
-        if not enquiry_ip_allowed(client_ip):
-            print(f"[ENQUIRY BLOCKED] rate limit hit from {client_ip}")
-            raise HTTPException(status_code=429, detail="Too many enquiries from your network. Please email connectjavid27@gmail.com directly.")
+        if not enquiry_attempt_allowed(client_ip):
+            print(f"[ENQUIRY BLOCKED] attempt limit hit from {client_ip}")
+            raise HTTPException(status_code=429, detail="Too many attempts from your network. Please try again in an hour or email connectjavid27@gmail.com directly.")
 
         clean_name = sanitize_user_input(req.name)
         clean_email = sanitize_user_input(req.email)
@@ -1438,6 +1451,10 @@ def create_enquiry(req: EnquiryRequest, request: Request):
             raise HTTPException(status_code=400, detail="Name, email, and message are required.")
         if len(clean_name) < 2 or not EMAIL_RE.match(clean_email) or len(clean_message) < 10:
             raise HTTPException(status_code=400, detail="Please enter your name, a valid email address, and a short message (10+ characters).")
+
+        if not enquiry_ip_allowed(client_ip):
+            print(f"[ENQUIRY BLOCKED] accepted-enquiry limit hit from {client_ip}")
+            raise HTTPException(status_code=429, detail="You've already sent 3 enquiries in the last hour. Please email connectjavid27@gmail.com directly.")
 
         # 1. Save neatly in SQLite database
         conn = sqlite3.connect(DB_PATH)

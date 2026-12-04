@@ -17,6 +17,8 @@ jobs:
           username: ${{ secrets.EC2_USER }}
           key: ${{ secrets.EC2_SSH_KEY }}
           script: |
+            # Stop at the first failing step so a broken install/build never gets restarted into production.
+            set -e
             cd ~/portfolio
             git pull origin main
             ./venv/bin/pip install -r requirements.txt

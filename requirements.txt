@@ -1,9 +1,12 @@
-fastapi==0.115.0
-uvicorn[standard]==0.30.6
-requests==2.32.3
-python-dotenv==1.0.1
-pydantic==2.9.2
-google-api-python-client>=2.150.0
-google-auth-httplib2>=0.2.0
-google-auth-oauthlib>=1.2.0
-python-dateutil>=2.9.0
+# Ranges (not exact pins) so the server keeps its working, newer installs.
+# Exact old pins forced downgrades that cannot build on Python 3.14.
+# Floors are releases that support Python 3.14; caps stop surprise major upgrades.
+fastapi>=0.118,<0.142  # 0.142+ bundles OpenTelemetry hooks that crash with current opentelemetry-api
+uvicorn[standard]>=0.37,<1.0
+requests>=2.32.3,<3.0
+python-dotenv>=1.0.1,<2.0
+pydantic>=2.12,<3.0
+google-api-python-client>=2.150.0,<3.0
+google-auth-httplib2>=0.2.0,<1.0
+google-auth-oauthlib>=1.2.0,<2.0
+python-dateutil>=2.9.0,<3.0
